@@ -7,6 +7,9 @@ messages — what changed and why, not just what.
 
 ### Changed
 
+- **The banner is bold.** The `tuxwire` wordmark at the top is now drawn in
+  bold, in the same color as before, so it stands out more without changing
+  its shape. It matches the bold logo in the Android app.
 - **A blank line separates the articles.** Every article in the list (topic,
   Saved, History and search views) now ends in an empty spacer line, like the
   feed list, so neighbouring entries are easier to tell apart. An article takes

@@ -187,7 +187,7 @@ top row that never scrolls or changes, with the working area rendered
 underneath.
 
 - **Banner bar (top, full width, fixed height):** the `tuxwire` figlet
-  wordmark, rendered persistently — full-width means the original figlet
+  wordmark, drawn in bold (the same weight as the Android app's logo), rendered persistently — full-width means the original figlet
   ASCII banner (37 chars, `standard` font) fits comfortably with room to
   spare, no need for a cramped/narrow substitute. This region never
   changes regardless of topic, view, or selection state.
