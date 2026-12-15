@@ -3513,7 +3513,7 @@ fn render(
 
 /// The top banner bar (`docs/ARCHITECTURE.md` § 3. TUI): the `tuxwire`
 /// figlet wordmark (`BANNER`), spanning the full terminal width, styled in
-/// `theme.accent_unread`. Same pattern as Claude Code's own terminal header
+/// bold `theme.accent_unread`. Same pattern as Claude Code's own terminal header
 /// -- a reserved top row that never scrolls, resizes, or changes regardless
 /// of topic, view, or selection state, which is why this function -- unlike
 /// `render_sidebar`/`render_articles` right below it -- takes no such state
@@ -3526,9 +3526,17 @@ fn render(
 /// "fits comfortably" -- centering is what actually uses that spare room
 /// instead of leaving it all bunched up on the right.
 fn render_banner(frame: &mut Frame, theme: &Theme, area: Rect) {
+    // Bold makes the wordmark's strokes heavier, so it stands out more against
+    // the background without changing its shape: the characters keep the same
+    // width in a monospace font, so the rows still line up. Terminals draw bold
+    // either as a heavier font weight or as a brighter color; both read well
+    // here.
+    let banner_style = Style::new()
+        .fg(theme.accent_unread)
+        .add_modifier(Modifier::BOLD);
     let lines: Vec<Line> = BANNER
         .iter()
-        .map(|line| Line::styled(*line, Style::new().fg(theme.accent_unread)))
+        .map(|line| Line::styled(*line, banner_style))
         .collect();
 
     let banner = Paragraph::new(lines)
