@@ -79,6 +79,13 @@ async fn main() -> anyhow::Result<()> {
         Ok(None) => {}
         Err(message) => anyhow::bail!("{message}\n\n{}", opml_cli::USAGE),
     }
+
+    // Name the terminal tab "tuxwire" so it's easy to find among other tabs.
+    // It goes after the `sync` and OPML commands, so only the full-screen
+    // reader renames the tab, and before fetching, so the name shows while
+    // feeds are still loading. `?` passes any write error up to the caller.
+    crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle("tuxwire"))?;
+
     let home = paths::home_dir();
 
     // Pick the active list and load its sources (just the file; nothing is
