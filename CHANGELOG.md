@@ -48,6 +48,14 @@ messages — what changed and why, not just what.
 
 ### Fixed
 
+- **"Open in browser" works for Blogger and similar feeds.** An article's
+  address is now the entry's real page (its `alternate` link) instead of the
+  first link listed, which on Blogger was the raw Atom XML. Articles from such
+  feeds get their correct address the next time the feed refreshes.
+- **Relative article links work.** A feed that writes `/post5.html` instead of a
+  full address now gets it joined onto the feed's own address, so it opens, and
+  two sites with the same relative path are no longer mixed up.
+
 - **Renaming a feed no longer hides its older articles.** A feed row in the
   sidebar is now found by the feed's address, not its name, so changing
   `name = ...` (or the topic) in `sources.toml` keeps every article that feed
