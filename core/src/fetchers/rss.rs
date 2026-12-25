@@ -335,6 +335,68 @@ fn clean_feed_text(raw: &str, subtype: &str) -> String {
     }
 }
 
+/// Chooses the address of an article from an entry's links, as a full
+/// `http(s)://` address where possible.
+///
+/// Two things go wrong if the first link is simply taken:
+///
+/// 1. **Which link.** An Atom entry can carry several links, each with a
+///    `rel` that says what it is for. Blogger, for one, lists `rel="edit"` and
+///    `rel="self"` (both point at the raw Atom XML) *before* the real page,
+///    which is `rel="alternate"`. So the order of preference is:
+///    the first `alternate` link, then the first link with no `rel` at all
+///    (what RSS `<link>` and a plain Atom `<link href>` look like once parsed),
+///    then, only as a last resort, the first link whatever it is.
+/// 2. **Relative links.** Some feeds write `/post5.html`. On its own that is no
+///    address at all (it can't be opened, and two sites using the same path
+///    would look like the same article), so it is joined onto the feed's own
+///    address (`feed_url`). If `feed_url` isn't a web address (a feed *file*
+///    on disk has a path there) or the link can't be joined, it is kept as
+///    written.
+///
+/// Returns an empty string when the entry has no usable link.
+fn entry_link(links: &[feed_rs::model::Link], feed_url: &str) -> String {
+    // A link with an empty `href` is no use to anyone, so it never counts.
+    let usable = || links.iter().filter(|l| !l.href.trim().is_empty());
+
+    // `rel` values are compared without regard to case, and "alternate" may
+    // be one word among several in the attribute (`rel="alternate nofollow"`).
+    let is_alternate = |l: &&feed_rs::model::Link| {
+        l.rel.as_deref().is_some_and(|rel| {
+            rel.split_whitespace()
+                .any(|word| word.eq_ignore_ascii_case("alternate"))
+        })
+    };
+
+    // `.or_else` only runs the next search if the previous one found nothing,
+    // which gives the order of preference described above.
+    let chosen = usable()
+        .find(is_alternate)
+        .or_else(|| usable().find(|l| l.rel.is_none()))
+        .or_else(|| usable().next());
+
+    let Some(link) = chosen else {
+        return String::new();
+    };
+    let href = link.href.trim();
+
+    // A link that is already a complete address is returned exactly as the
+    // feed wrote it. Passing it through `join` could quietly reword it (a
+    // trailing `/`, different escaping), and an article's address is how
+    // read marks, saved articles and sync recognise it, so existing ones must
+    // not change.
+    if reqwest::Url::parse(href).is_ok() {
+        return href.to_string();
+    }
+
+    // Otherwise it is relative. `Url::join` handles every kind (`/a`, `a`,
+    // `../a`, `//host/a`).
+    match reqwest::Url::parse(feed_url).and_then(|base| base.join(href)) {
+        Ok(full) => full.to_string(),
+        Err(_) => href.to_string(),
+    }
+}
+
 /// Turns a parsed feed into the app's own `Article`s, one per entry.
 ///
 /// This is the pure half of fetching: no network, no files. `RssFetcher::fetch`
@@ -386,18 +448,9 @@ pub fn articles_from_feed(
                 .map(|t| t.content)
                 .unwrap_or_else(|| String::from("(untitled)"));
 
-            // `entry.links` is a `Vec<Link>` — most feeds put exactly
-            // one link on each entry, but the type allows more, so we
-            // take the first one. `.first()` returns `Option<&Link>`
-            // (a reference, since it's borrowing out of the `Vec`
-            // rather than removing from it), hence `.map(|link|
-            // link.href.clone())` to get an owned `String` out of the
-            // borrowed `Link`.
-            let url = entry
-                .links
-                .first()
-                .map(|link| link.href.clone())
-                .unwrap_or_default();
+            // Pick the entry's article address and make it absolute; see
+            // `entry_link` for how the link is chosen and resolved.
+            let url = entry_link(&entry.links, feed_url);
 
             // Prefer the entry's `published` date; fall back to
             // `updated` (some feeds only set one or the other); fall
@@ -743,5 +796,120 @@ mod tests {
     fn non_feed_bytes_are_an_error() {
         assert!(parse_feed_bytes(b"<html><body>Not a feed</body></html>").is_err());
         assert!(parse_feed_bytes(b"").is_err());
+    }
+
+    /// Parses a one-entry Atom feed whose entry holds the given `<link>` tags
+    /// and returns the article it becomes, filed under `feed_url`.
+    fn atom_article(links: &str, feed_url: &str) -> Article {
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><id>x</id><updated>2026-01-01T00:00:00Z</updated>
+<entry><title>A</title><id>y</id><updated>2026-01-01T00:00:00Z</updated>{links}</entry></feed>"#
+        );
+        let feed = parse_feed_bytes(xml.as_bytes()).expect("test feed should parse");
+        articles_from_feed(feed, "T", "t", feed_url).remove(0)
+    }
+
+    /// Blogger lists `edit` and `self` (raw Atom XML) before the real page; the
+    /// article must be the `alternate` link.
+    #[test]
+    fn the_alternate_link_beats_edit_and_self_links() {
+        let links = r#"<link rel="replies" type="application/atom+xml" href="https://www.blogger.com/feeds/1/posts/default/2/comments/default"/>
+<link rel="edit" type="application/atom+xml" href="https://www.blogger.com/feeds/1/posts/default/2"/>
+<link rel="self" type="application/atom+xml" href="https://www.blogger.com/feeds/1/posts/default/2"/>
+<link rel="alternate" type="text/html" href="https://blog.example.com/2026/01/post.html"/>"#;
+        let article = atom_article(links, "https://blog.example.com/feeds/posts/default");
+        assert_eq!(article.url, "https://blog.example.com/2026/01/post.html");
+    }
+
+    /// With no `alternate`, a link that has no `rel` is next best, and only
+    /// then the first link whatever it is.
+    #[test]
+    fn a_link_without_rel_is_next_best_then_the_first_link() {
+        let links = r#"<link rel="edit" href="https://e.example.com/edit"/>
+<link href="https://e.example.com/page"/>"#;
+        assert_eq!(
+            atom_article(links, "https://e.example.com/feed").url,
+            "https://e.example.com/page"
+        );
+        let only_edit = r#"<link rel="edit" href="https://e.example.com/edit"/>"#;
+        assert_eq!(
+            atom_article(only_edit, "https://e.example.com/feed").url,
+            "https://e.example.com/edit"
+        );
+    }
+
+    /// `rel` is matched without regard to case and as one word among several.
+    #[test]
+    fn rel_matching_ignores_case_and_extra_words() {
+        let links = r#"<link rel="self" href="https://e.example.com/self"/>
+<link rel="Alternate nofollow" href="https://e.example.com/page"/>"#;
+        assert_eq!(
+            atom_article(links, "https://e.example.com/feed").url,
+            "https://e.example.com/page"
+        );
+    }
+
+    /// A relative link is joined onto the feed's address, whichever form it
+    /// takes; a complete address is left as it is.
+    #[test]
+    fn relative_links_are_resolved_against_the_feed_address() {
+        let feed = "https://site.example.com/blog/feed.xml";
+        let cases = [
+            ("/post5.html", "https://site.example.com/post5.html"),
+            ("post6.html", "https://site.example.com/blog/post6.html"),
+            ("../post7.html", "https://site.example.com/post7.html"),
+            ("//cdn.example.org/p.html", "https://cdn.example.org/p.html"),
+            ("https://other.example.net/p", "https://other.example.net/p"),
+        ];
+        for (href, expected) in cases {
+            let article = atom_article(&format!(r#"<link href="{href}"/>"#), feed);
+            assert_eq!(article.url, expected, "for href {href}");
+        }
+    }
+
+    /// A complete address is never reworded by `entry_link`: no trailing slash
+    /// or re-escaping is added. (The links are built by hand here, because the
+    /// feed parser tidies addresses itself before `entry_link` ever sees them.)
+    #[test]
+    fn complete_addresses_are_left_exactly_as_written() {
+        for href in ["https://e.example.com", "https://e.example.com/a b?x=%7e"] {
+            // `Link`'s own constructor is only for feed-rs's tests, so the
+            // struct is filled in field by field.
+            let links = [feed_rs::model::Link {
+                href: href.to_string(),
+                rel: None,
+                media_type: None,
+                href_lang: None,
+                title: None,
+                length: None,
+            }];
+            assert_eq!(entry_link(&links, "https://e.example.com/feed"), href);
+        }
+    }
+
+    /// Two sites that use the same relative path no longer share an address,
+    /// so they are not mistaken for the same article.
+    #[test]
+    fn the_same_relative_path_on_two_sites_gives_two_addresses() {
+        let one = atom_article(
+            r#"<link href="/post5.html"/>"#,
+            "https://one.example.com/feed",
+        );
+        let two = atom_article(
+            r#"<link href="/post5.html"/>"#,
+            "https://two.example.com/feed",
+        );
+        assert_ne!(one.url, two.url);
+    }
+
+    /// A feed read from a file has a path, not a web address, in `feed_url`:
+    /// the link is kept as the feed wrote it, and an entry with no link gets an
+    /// empty address instead of a made-up one.
+    #[test]
+    fn links_are_kept_when_there_is_no_web_address_to_resolve_against() {
+        let kept = atom_article(r#"<link href="/post5.html"/>"#, "/home/me/feed.rss");
+        assert_eq!(kept.url, "/post5.html");
+        assert_eq!(atom_article("", "https://e.example.com/feed").url, "");
     }
 }
