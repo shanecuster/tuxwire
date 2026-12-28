@@ -210,6 +210,102 @@ impl Storage {
             .map_err(Into::into)
     }
 
+    /// Gives an article stored under a *wrong* address its corrected one,
+    /// instead of storing it a second time. Returns `true` when it did that,
+    /// and `false` when the article should be inserted as usual.
+    ///
+    /// Why this exists: an article's address is what identifies it (see
+    /// [`Storage::insert_article`]). Older versions of tuxwire sometimes
+    /// stored a wrong address, such as Blogger's raw-XML `rel="edit"` link, or
+    /// a relative link like `/post5.html`. Once the feed reader learned to
+    /// pick the right address, the very same entries came back under new
+    /// addresses, and each would have counted as a brand-new article, leaving
+    /// the old copy behind as a second, unread entry.
+    ///
+    /// The rule, for an article `article` from a feed whose full list of
+    /// current entries is `current_urls`:
+    ///
+    /// 1. If a row already has this address, there is nothing to fix.
+    /// 2. Otherwise look for rows from the **same feed** with the **same title**
+    ///    and the **same publication date**, whose address is **not in
+    ///    `current_urls`** (so the feed no longer lists it, which is what
+    ///    makes it the old, wrong copy and not a different post).
+    /// 3. If there is **exactly one** such row, change its address to the
+    ///    corrected one, in place. The row keeps its ID, read state and
+    ///    skipped state, and does not count as a new article.
+    /// 4. In any other case (none, or more than one, which could mean two
+    ///    different posts sharing a title and a date) do nothing, and the
+    ///    caller inserts the article normally.
+    ///
+    /// Saved and noted articles are never touched. Sync identifies a saved
+    /// article by its address, so changing it would leave the old copy on the
+    /// server to come back as a second saved article on another device. Such
+    /// an article keeps its old address, and the corrected copy is stored next
+    /// to it as an ordinary article.
+    ///
+    /// Feeds that have no dates are not matched: with no date, the article's
+    /// timestamp is "now" on every fetch, so it never equals the stored one.
+    ///
+    /// - `article` is a freshly fetched article (`feed_url` must be set).
+    /// - `current_urls` holds the addresses of every entry in this fetch of
+    ///   the feed, borrowed from the fetched articles.
+    pub fn adopt_corrected_address(
+        &self,
+        article: &Article,
+        current_urls: &HashSet<&str>,
+    ) -> anyhow::Result<bool> {
+        // Without a feed address there is nothing to match the feed on.
+        let Some(feed_url) = article.feed_url.as_deref() else {
+            return Ok(false);
+        };
+
+        // Step 1: already stored under this address, so nothing to correct.
+        let known: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM articles WHERE url = ?1)",
+            params![article.url],
+            |row| row.get(0),
+        )?;
+        if known {
+            return Ok(false);
+        }
+
+        // Step 2: rows from the same feed with the same title and date that
+        // are neither saved nor noted. (`note IS NULL` is SQL's way of asking
+        // "has no note"; `= NULL` would never match.)
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url FROM articles
+             WHERE feed_url = ?1 AND title = ?2 AND timestamp = ?3
+               AND saved = 0 AND note IS NULL",
+        )?;
+        let candidates: Vec<(i64, String)> = stmt
+            .query_map(params![feed_url, article.title, article.timestamp], |row| {
+                // The types are spelled out so the later `.filter` can use
+                // the address as a `String`.
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            // Only rows whose address the feed no longer lists are old copies.
+            .filter(|(_, url)| !current_urls.contains(url.as_str()))
+            .collect();
+
+        // Step 3: exactly one old copy. `[(id, _)]` matches a slice holding
+        // precisely one element; any other length falls through to `false`.
+        if let [(id, _)] = candidates.as_slice() {
+            self.conn.execute(
+                "UPDATE articles SET url = ?2 WHERE id = ?1",
+                params![id, article.url],
+            )?;
+            // Same as a normal insert: if another device already marked this
+            // address as opened, apply it now.
+            self.apply_waiting_read_mark(&article.url)?;
+            return Ok(true);
+        }
+
+        // Step 4: none, or too many to be sure which is the old copy.
+        Ok(false)
+    }
+
     /// Best-effort backfill of `feed_url` for articles stored before
     /// migration 005, by matching each article's `source` *name* against
     /// the configured sources in `sources` (`(name, feed_url)` pairs, e.g.
@@ -1168,6 +1264,146 @@ mod tests {
     /// tests.
     fn test_storage() -> Storage {
         Storage::from_connection(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    /// A test article from a feed, with a fixed date so two of them can match.
+    fn feed_article(title: &str, url: &str) -> Article {
+        let mut article = Article::new(
+            title.to_string(),
+            url.to_string(),
+            "Blog".to_string(),
+            "tech".to_string(),
+            "2026-03-31T12:00:00Z".parse().unwrap(),
+        );
+        article.feed_url = Some("https://blog.example.com/feed".to_string());
+        article
+    }
+
+    /// The address of the article with this row ID.
+    fn url_of(storage: &Storage, id: i64) -> String {
+        storage
+            .conn
+            .query_row("SELECT url FROM articles WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    /// An old copy stored under a wrong address gets the corrected address in
+    /// place: same row, same read state, and no second article.
+    #[test]
+    fn a_corrected_address_is_adopted_in_place() {
+        let storage = test_storage();
+        let old = feed_article("A post", "https://blogger.example.com/feeds/1/edit");
+        let id = storage.insert_article(&old).unwrap();
+        storage.mark_read(id).unwrap();
+
+        let fixed = feed_article("A post", "https://blog.example.com/a-post.html");
+        let current: HashSet<&str> = HashSet::from([fixed.url.as_str()]);
+        assert!(storage.adopt_corrected_address(&fixed, &current).unwrap());
+
+        assert_eq!(storage.article_count().unwrap(), 1);
+        assert_eq!(url_of(&storage, id), "https://blog.example.com/a-post.html");
+        // The read state came along, and a normal insert now finds the row.
+        assert_eq!(storage.insert_article(&fixed).unwrap(), id);
+        assert!(storage.article_count().unwrap() == 1);
+    }
+
+    /// An article that is already stored under the new address is left alone.
+    #[test]
+    fn an_already_known_address_is_not_touched() {
+        let storage = test_storage();
+        let article = feed_article("A post", "https://blog.example.com/a-post.html");
+        storage.insert_article(&article).unwrap();
+        let current: HashSet<&str> = HashSet::from([article.url.as_str()]);
+        assert!(!storage.adopt_corrected_address(&article, &current).unwrap());
+    }
+
+    /// A saved article keeps its old address; the corrected copy is not
+    /// adopted onto it (sync identifies saved articles by address).
+    #[test]
+    fn a_saved_article_is_left_alone() {
+        let storage = test_storage();
+        let old = feed_article("A post", "https://blogger.example.com/feeds/1/edit");
+        let id = storage.insert_article(&old).unwrap();
+        storage.save_article(id, None).unwrap();
+
+        let fixed = feed_article("A post", "https://blog.example.com/a-post.html");
+        let current: HashSet<&str> = HashSet::from([fixed.url.as_str()]);
+        assert!(!storage.adopt_corrected_address(&fixed, &current).unwrap());
+        assert_eq!(
+            url_of(&storage, id),
+            "https://blogger.example.com/feeds/1/edit"
+        );
+    }
+
+    /// An article with a note is left alone too.
+    #[test]
+    fn a_noted_article_is_left_alone() {
+        let storage = test_storage();
+        let old = feed_article("A post", "https://blogger.example.com/feeds/1/edit");
+        let id = storage.insert_article(&old).unwrap();
+        storage
+            .save_article(id, Some("remember this".to_string()))
+            .unwrap();
+
+        let fixed = feed_article("A post", "https://blog.example.com/a-post.html");
+        let current: HashSet<&str> = HashSet::from([fixed.url.as_str()]);
+        assert!(!storage.adopt_corrected_address(&fixed, &current).unwrap());
+    }
+
+    /// A row whose address the feed still lists is a different post, not an
+    /// old copy, even with the same title and date.
+    #[test]
+    fn a_row_the_feed_still_lists_is_not_an_old_copy() {
+        let storage = test_storage();
+        let first = feed_article("Weekly update", "https://blog.example.com/one");
+        let id = storage.insert_article(&first).unwrap();
+
+        let second = feed_article("Weekly update", "https://blog.example.com/two");
+        let current: HashSet<&str> = HashSet::from([first.url.as_str(), second.url.as_str()]);
+        assert!(!storage.adopt_corrected_address(&second, &current).unwrap());
+        assert_eq!(url_of(&storage, id), "https://blog.example.com/one");
+    }
+
+    /// A different date means a different post, so nothing is adopted.
+    #[test]
+    fn a_different_date_is_not_adopted() {
+        let storage = test_storage();
+        let old = feed_article("A post", "https://blogger.example.com/feeds/1/edit");
+        storage.insert_article(&old).unwrap();
+
+        let mut fixed = feed_article("A post", "https://blog.example.com/a-post.html");
+        fixed.timestamp = "2026-04-01T12:00:00Z".parse().unwrap();
+        let current: HashSet<&str> = HashSet::from([fixed.url.as_str()]);
+        assert!(!storage.adopt_corrected_address(&fixed, &current).unwrap());
+    }
+
+    /// With two possible old copies it is unclear which one to fix, so
+    /// nothing is adopted.
+    #[test]
+    fn two_possible_old_copies_are_not_guessed_between() {
+        let storage = test_storage();
+        storage
+            .insert_article(&feed_article("A post", "https://old.example.com/1"))
+            .unwrap();
+        storage
+            .insert_article(&feed_article("A post", "https://old.example.com/2"))
+            .unwrap();
+
+        let fixed = feed_article("A post", "https://blog.example.com/a-post.html");
+        let current: HashSet<&str> = HashSet::from([fixed.url.as_str()]);
+        assert!(!storage.adopt_corrected_address(&fixed, &current).unwrap());
+    }
+
+    /// An article without a feed address cannot be matched.
+    #[test]
+    fn an_article_without_a_feed_address_is_not_adopted() {
+        let storage = test_storage();
+        let mut article = feed_article("A post", "https://blog.example.com/a-post.html");
+        article.feed_url = None;
+        let current: HashSet<&str> = HashSet::new();
+        assert!(!storage.adopt_corrected_address(&article, &current).unwrap());
     }
 
     #[test]
