@@ -97,7 +97,21 @@ impl FetchReport {
         // `match` on the result: store the articles, or note the failure.
         match outcome.result {
             Ok(articles) => {
+                // Every address this feed lists right now. An older copy of
+                // an article stored under a wrong address is recognised by its
+                // address being missing from this set (see
+                // `Storage::adopt_corrected_address`).
+                let current_urls: HashSet<&str> = articles
+                    .iter()
+                    .map(|article| article.url.as_str())
+                    .collect();
                 for article in &articles {
+                    // An article that only had its address corrected is not
+                    // new: it keeps its row, so it is neither stored again nor
+                    // added to `new_article_ids`.
+                    if storage.adopt_corrected_address(article, &current_urls)? {
+                        continue;
+                    }
                     self.record_insert(storage, article)?;
                 }
             }
@@ -237,6 +251,72 @@ mod tests {
         assert_eq!(storage.article_count().unwrap(), 1);
         assert_eq!(report.failure_messages.len(), 1);
         assert!(report.failure_messages[0].starts_with("Broken: "));
+    }
+
+    /// An article first stored under a wrong address, then fetched again under
+    /// the corrected one, stays one article: not stored twice and not counted
+    /// as new. The feed's other entries are stored as usual.
+    #[test]
+    fn a_corrected_address_is_not_a_new_article() {
+        let storage = Storage::open_in_memory().unwrap();
+        let feed = "https://blog.example.com/feed";
+        // Builds a dated article from the test feed.
+        let make = |title: &str, url: &str| {
+            let mut article = Article::new(
+                title.to_string(),
+                url.to_string(),
+                "Blog".to_string(),
+                "tech".to_string(),
+                "2026-03-31T12:00:00Z".parse().unwrap(),
+            );
+            article.feed_url = Some(feed.to_string());
+            article
+        };
+        let outcome = |articles: Vec<Article>| FetchOutcome {
+            name: "Blog".to_string(),
+            result: Ok(articles),
+        };
+
+        // Round 1: what an older version stored (the wrong address).
+        let mut first = FetchReport::default();
+        first
+            .record_outcome(
+                &storage,
+                outcome(vec![make("Post", "https://x.example.com/edit/1")]),
+            )
+            .unwrap();
+        assert_eq!(first.new_article_ids.len(), 1);
+
+        // Round 2: the same post with its corrected address, plus a brand new
+        // one with a different title.
+        let mut second = FetchReport::default();
+        second
+            .record_outcome(
+                &storage,
+                outcome(vec![
+                    make("Post", "https://blog.example.com/post.html"),
+                    make("Newer post", "https://blog.example.com/newer.html"),
+                ]),
+            )
+            .unwrap();
+
+        // Two articles in total, and only the genuinely new one is "new".
+        assert_eq!(storage.article_count().unwrap(), 2);
+        assert_eq!(second.new_article_ids.len(), 1);
+
+        // Round 3: nothing changes, nothing is new.
+        let mut third = FetchReport::default();
+        third
+            .record_outcome(
+                &storage,
+                outcome(vec![
+                    make("Post", "https://blog.example.com/post.html"),
+                    make("Newer post", "https://blog.example.com/newer.html"),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(storage.article_count().unwrap(), 2);
+        assert!(third.new_article_ids.is_empty());
     }
 
     /// `fetch_all` returns one outcome per source, in order, and a dead
