@@ -48,6 +48,15 @@ messages — what changed and why, not just what.
 
 ### Fixed
 
+- **Articles whose address was corrected no longer appear twice.** After the
+  link fixes below, a feed that had been stored with a wrong address (Blogger's
+  raw-XML link, or a relative link) would have listed each of its articles a
+  second time. A refresh now gives the old copy its corrected address instead,
+  keeping its read state, when exactly one article from the same feed has the
+  same title and date and the feed no longer lists the old address. Saved and
+  noted articles are left as they are, because sync identifies them by address,
+  so those keep their old address and the corrected copy is added beside them.
+  Feeds with no dates aren't matched.
 - **"Open in browser" works for Blogger and similar feeds.** An article's
   address is now the entry's real page (its `alternate` link) instead of the
   first link listed, which on Blogger was the raw Atom XML. Articles from such
