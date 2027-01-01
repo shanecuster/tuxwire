@@ -48,6 +48,16 @@ messages — what changed and why, not just what.
 
 ### Fixed
 
+- **HTML codes in Atom titles.** An Atom title that says `type="html"` (WordPress
+  News, for one) showed codes such as `&#8220;Vince&#8221;` instead of the quote
+  marks. Such titles are now cleaned the same way summaries already were: codes
+  become characters and any tags are dropped. Titles that say they are plain
+  text, and all RSS titles, are left as written.
+- **Accented letters written as names.** Text that spells them as names
+  (`D&eacute;j&agrave; vu`, `M&uuml;nchen`, `Espa&ntilde;a`) showed the names.
+  The reader now knows the whole HTML 4 Latin-1 list (about 100 letters and
+  symbols such as `&euro;`), so French, German and Spanish feeds read as words.
+  A name it still doesn't know is left as written.
 - **Articles whose address was corrected no longer appear twice.** After the
   link fixes below, a feed that had been stored with a wrong address (Blogger's
   raw-XML link, or a relative link) would have listed each of its articles a

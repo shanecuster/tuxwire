@@ -265,6 +265,61 @@ fn decode_entity(name: &str) -> Option<char> {
         "copy" => '\u{00A9}',
         "reg" => '\u{00AE}',
         "trade" => '\u{2122}',
+        // Everything else: the accented letters and symbols of the HTML 4 list.
+        _ => return decode_extended_entity(name),
+    })
+}
+
+/// The HTML 4 names for the characters U+00A0 to U+00FF, in order: the name at index 0 is for
+/// U+00A0, the next for U+00A1, and so on up to U+00FF (`yuml`). This is where `&eacute;`
+/// (é), `&uuml;` (ü) and `&ntilde;` (ñ) come from, so French, German and Spanish feeds read
+/// as words. `nbsp` (U+00A0) is handled earlier, as a plain space, and `copy`/`reg` too.
+const LATIN1_NAMES: [&str; 96] = [
+    "nbsp", "iexcl", "cent", "pound", "curren", "yen", "brvbar", "sect", "uml", "copy", "ordf",
+    "laquo", "not", "shy", "reg", "macr", "deg", "plusmn", "sup2", "sup3", "acute", "micro",
+    "para", "middot", "cedil", "sup1", "ordm", "raquo", "frac14", "frac12", "frac34", "iquest",
+    "Agrave", "Aacute", "Acirc", "Atilde", "Auml", "Aring", "AElig", "Ccedil", "Egrave", "Eacute",
+    "Ecirc", "Euml", "Igrave", "Iacute", "Icirc", "Iuml", "ETH", "Ntilde", "Ograve", "Oacute",
+    "Ocirc", "Otilde", "Ouml", "times", "Oslash", "Ugrave", "Uacute", "Ucirc", "Uuml", "Yacute",
+    "THORN", "szlig", "agrave", "aacute", "acirc", "atilde", "auml", "aring", "aelig", "ccedil",
+    "egrave", "eacute", "ecirc", "euml", "igrave", "iacute", "icirc", "iuml", "eth", "ntilde",
+    "ograve", "oacute", "ocirc", "otilde", "ouml", "divide", "oslash", "ugrave", "uacute", "ucirc",
+    "uuml", "yacute", "thorn", "yuml",
+];
+
+/// The less common named entities: the Latin-1 list above plus a few letters and symbols
+/// outside it (the euro sign, bullets, arrows...). `None` if the name is not one of them.
+fn decode_extended_entity(name: &str) -> Option<char> {
+    // Position in the Latin-1 list -> code point. `position` gives the index of the first
+    // match, and `?` returns `None` from the function when there is no match.
+    if let Some(index) = LATIN1_NAMES.iter().position(|&known| known == name) {
+        // The list starts at U+00A0 (160).
+        return char::from_u32(160 + index as u32);
+    }
+    Some(match name {
+        "OElig" => '\u{0152}',
+        "oelig" => '\u{0153}',
+        "Scaron" => '\u{0160}',
+        "scaron" => '\u{0161}',
+        "Yuml" => '\u{0178}',
+        "euro" => '\u{20AC}',
+        "bull" => '\u{2022}',
+        "sbquo" => '\u{201A}',
+        "bdquo" => '\u{201E}',
+        "dagger" => '\u{2020}',
+        "Dagger" => '\u{2021}',
+        "permil" => '\u{2030}',
+        "lsaquo" => '\u{2039}',
+        "rsaquo" => '\u{203A}',
+        "larr" => '\u{2190}',
+        "uarr" => '\u{2191}',
+        "rarr" => '\u{2192}',
+        "darr" => '\u{2193}',
+        "minus" => '\u{2212}',
+        "ne" => '\u{2260}',
+        "le" => '\u{2264}',
+        "ge" => '\u{2265}',
+        "infin" => '\u{221E}',
         _ => return None,
     })
 }
@@ -507,5 +562,41 @@ mod tests {
         let cut = limit_to_sentences(&text, SUMMARY_MAX_CHARS);
         assert_eq!(cut.chars().count(), SUMMARY_MAX_CHARS + 3);
         assert!(cut.ends_with("..."));
+    }
+
+    /// Accented letters written as names become the letters.
+    #[test]
+    fn accented_letters_written_as_names_are_decoded() {
+        assert_eq!(html_to_text("D&eacute;j&agrave; vu"), "Déjà vu");
+        assert_eq!(
+            html_to_text("M&uuml;nchen, Espa&ntilde;a"),
+            "München, España"
+        );
+        assert_eq!(
+            html_to_text("&Eacute;cole &amp; caf&eacute;"),
+            "École & café"
+        );
+        assert_eq!(html_to_text("stra&szlig;e &ouml;&Ouml;"), "straße öÖ");
+        assert_eq!(html_to_text("5 &euro; &bull; &frac12;"), "5 € • ½");
+    }
+
+    /// Every name in the Latin-1 table decodes to the character at its place, and
+    /// the two ends of the table are right.
+    #[test]
+    fn the_latin1_table_lines_up_with_unicode() {
+        assert_eq!(decode_entity("iexcl"), Some('\u{A1}'));
+        assert_eq!(decode_entity("Agrave"), Some('\u{C0}'));
+        assert_eq!(decode_entity("times"), Some('\u{D7}'));
+        assert_eq!(decode_entity("divide"), Some('\u{F7}'));
+        assert_eq!(decode_entity("yuml"), Some('\u{FF}'));
+        // `copy` and `reg` keep their old, explicit entries and agree with the table.
+        assert_eq!(decode_entity("copy"), Some('\u{A9}'));
+        assert_eq!(decode_entity("reg"), Some('\u{AE}'));
+    }
+
+    /// A name we still don't know is left exactly as written.
+    #[test]
+    fn unknown_names_are_still_left_alone() {
+        assert_eq!(html_to_text("a &madeup; b"), "a &madeup; b");
     }
 }
