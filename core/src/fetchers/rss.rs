@@ -323,6 +323,23 @@ fn entry_summary(entry: &feed_rs::model::Entry) -> Option<String> {
     Some(limit_to_sentences(&text, SUMMARY_MAX_CHARS))
 }
 
+/// The title of an entry as plain, single-line text, or `(untitled)` when there is none.
+///
+/// An Atom title can say `type="html"`, and then it may contain entities such as
+/// `&#8220;` or `&eacute;` (or even tags), which must be turned into what they stand for.
+/// [`clean_feed_text`] does that according to the declared type, the same way summaries are
+/// handled, so a title that says it is plain text keeps a literal `&` or `<`.
+fn entry_title(entry: &feed_rs::model::Entry) -> String {
+    entry
+        .title
+        .as_ref()
+        .map(|text| clean_feed_text(&text.content, text.content_type.subty().as_str()))
+        // A title is one line: any line break in it (from a tag or the source) becomes a space.
+        .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| String::from("(untitled)"))
+}
+
 /// Turns the text of one feed element into plain text, depending on its
 /// declared type: text that says it is plain is only tidied (so a `<` in it is
 /// a real less-than sign), and anything else (HTML, XHTML) has its markup
@@ -436,17 +453,11 @@ pub fn articles_from_feed(
             // `entry`, after which it could no longer be borrowed whole.
             let summary = entry_summary(&entry);
 
-            // `entry.title` is `Option<feed_rs::model::Text>` — a
-            // feed entry isn't guaranteed to have a title. `.map(...)`
-            // on an `Option` transforms the value *if present*
-            // without needing an explicit `if`/`match`; `.unwrap_or_else(...)`
-            // then supplies a fallback if it was `None`. Chaining the
-            // two reads almost like a sentence: "the title's text
-            // content, or '(untitled)' if there wasn't one."
-            let title = entry
-                .title
-                .map(|t| t.content)
-                .unwrap_or_else(|| String::from("(untitled)"));
+            // `entry.title` is `Option<feed_rs::model::Text>` — a feed entry
+            // isn't guaranteed to have a title, and the text says how it is
+            // written (plain, or HTML such as `WordPress &#8220;Vince&#8221;`).
+            // `entry_title` cleans it accordingly; see there.
+            let title = entry_title(&entry);
 
             // Pick the entry's article address and make it absolute; see
             // `entry_link` for how the link is chosen and resolved.
@@ -911,5 +922,53 @@ mod tests {
         let kept = atom_article(r#"<link href="/post5.html"/>"#, "/home/me/feed.rss");
         assert_eq!(kept.url, "/post5.html");
         assert_eq!(atom_article("", "https://e.example.com/feed").url, "");
+    }
+
+    /// The title of the first entry of a feed, as shown.
+    fn first_title(xml: &str) -> String {
+        let feed = feed_rs::parser::parse(xml.as_bytes()).expect("test feed should parse");
+        entry_title(&feed.entries[0])
+    }
+
+    /// An Atom feed whose one entry has the given `<title ...>` element.
+    fn atom_with_title(title_element: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><id>x</id><updated>2026-01-01T00:00:00Z</updated>
+<entry>{title_element}<id>y</id><updated>2026-01-01T00:00:00Z</updated>
+<link href="https://example.com/a"/></entry></feed>"#
+        )
+    }
+
+    /// The WordPress case: an HTML-typed Atom title with numeric entities.
+    #[test]
+    fn html_atom_titles_have_their_entities_decoded() {
+        let xml = atom_with_title(
+            r#"<title type="html">WordPress 7.2 &amp;#8220;Vince&amp;#8221;</title>"#,
+        );
+        assert_eq!(first_title(&xml), "WordPress 7.2 “Vince”");
+        let xml = atom_with_title(
+            r#"<title type="html">D&amp;eacute;j&amp;agrave; vu &amp;amp; <b>more</b></title>"#,
+        );
+        assert_eq!(first_title(&xml), "Déjà vu & more");
+    }
+
+    /// A title that says it is plain keeps literal characters, and an untyped one
+    /// (plain by default) is left as it is.
+    #[test]
+    fn plain_titles_are_left_as_written() {
+        let xml = atom_with_title(r#"<title type="text">1 &lt; 2 &amp; 3</title>"#);
+        assert_eq!(first_title(&xml), "1 < 2 & 3");
+        let xml = atom_with_title("<title>Just a title</title>");
+        assert_eq!(first_title(&xml), "Just a title");
+    }
+
+    /// RSS titles are plain text and behave as before, including the fallback.
+    #[test]
+    fn rss_titles_and_the_untitled_fallback_still_work() {
+        let xml = rss("");
+        assert_eq!(first_title(&xml), "A");
+        let xml = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>T</title><item><link>https://example.com/a</link></item></channel></rss>"#;
+        assert_eq!(first_title(xml), "(untitled)");
     }
 }
